@@ -11,10 +11,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install zsh
-        run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Install zsh and ShellCheck
+        run: sudo apt-get update && sudo apt-get install -y zsh shellcheck
       - name: Syntax
         run: bash -n cdh.zsh && zsh -n cdh.zsh
+      - name: ShellCheck
+        run: shellcheck -s bash cdh.zsh && shellcheck install.sh
+      - name: CHANGELOG has an entry for CDH_VERSION
+        run: grep -q "^## \[$(sed -n 's/^CDH_VERSION="\(.*\)"$/\1/p' cdh.zsh)\]" CHANGELOG.md
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -26,7 +30,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Tag must match CDH_VERSION
         run: grep -q "^CDH_VERSION=\"${GITHUB_REF_NAME#v}\"$" cdh.zsh
+      - name: Release notes from CHANGELOG
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## \[/ { p = index($0, "[" v "]") > 0; next } /^\[/ { p = 0 } p' CHANGELOG.md > notes.md
+          test -s notes.md
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" cdh.zsh --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" cdh.zsh install.sh --notes-file notes.md
