@@ -1,5 +1,12 @@
 # cdh - Change Directory History
 
+<p align="center">
+  <img width="627" height="305" alt="image"
+    src="https://github.com/user-attachments/assets/17bd93e0-5d3c-4460-b275-341627af2bb8" />
+</p>
+
+
+
 `cdh` is a small shell function for Zsh and Bash. It remembers the directories you work in and lets you jump back to them by number, or with fuzzy search if you have fzf.
 
 ## Install
