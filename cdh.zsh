@@ -2,11 +2,13 @@
 #
 # cdh - Change Directory History | @n0tjohnny
 
-CDH_VERSION="3.1.0"
+CDH_VERSION="3.2.0"
 # External tools are called as `command <tool>` and cd as `builtin cd`, so a user's
 # aliases or functions (mv -i, rm -i, a cd wrapper) never change what cdh does.
 
 _CDH_EMPTY_MSG="No history. Use 'cdh add' to start tracking."
+# A Position as typed: rejects "1abc", "1 2", "007" and numbers too big for shell arithmetic
+_CDH_POSITION='^[1-9][0-9]{0,8}$'
 
 # Resolve file locations from the environment on every call (no forks), so changing
 # DIR_HISTORY_FILE or XDG_CONFIG_HOME mid-session takes effect immediately
@@ -34,28 +36,155 @@ _cdh_trim() {
     printf '%s\n' "${out:-/}"
 }
 
-# Add directory to history
-_cdh_add() {
-    local dir="$1"
+# History lines are "time<TAB>visits<TAB>path", in manual order. A plain path line
+# (cdh 3.1 and older) reads as never visited and is rewritten on the next change.
+# This awk rule turns every line into that form; p is the path. A blank line is no entry:
+# it is skipped, so it is gone after the next change, and programs count rows themselves (not NR).
+# shellcheck disable=SC2016  # $0 is the awk record
+_CDH_ROW='$0 == "" { next } { if ($0 !~ /^[0-9]+\t[0-9]+\t/) $0 = "0\t0\t" $0; p = $0; sub(/^[^\t]*\t[^\t]*\t/, "", p) }'
+
+_cdh_rows() {
     _cdh_paths
-    local max_history="${CDH_MAX_HISTORY:-100}"
-    
-    # Skip if already in history
-    [[ -s "$_CDH_HISTORY" ]] && command grep -Fxq "$dir" "$_CDH_HISTORY" && return 0
-    
-    # Create file if needed
-    [[ ! -f "$_CDH_HISTORY" ]] && command touch "$_CDH_HISTORY"
-    
-    # Add to history
-    printf '%s\n' "$dir" >> "$_CDH_HISTORY"
-    
-    # Trim if too long
-    local lines
-    lines=$(command wc -l < "$_CDH_HISTORY" | command tr -d ' ')
-    if [[ $lines -gt $max_history ]]; then
-        command tail -n "$max_history" "$_CDH_HISTORY" > "${_CDH_HISTORY}.tmp"
-        command mv "${_CDH_HISTORY}.tmp" "$_CDH_HISTORY"
+    [[ -f "$_CDH_HISTORY" ]] || return 0
+    command awk -F '\t' "$_CDH_ROW"' { print }' "$_CDH_HISTORY"
+}
+
+# Rewrite the history through an awk program; it sees $1 time, $2 visits, p path,
+# d = the optional 2nd argument (passed through the environment so backslashes stay literal).
+# awk reads the file itself: if it cannot, nothing is replaced. The temp file is per shell ($$),
+# so shells writing at once never move each other's half-written file into place.
+# shortcut: two writes at the same instant keep only the last (one visit count is lost); add a lock if that ever matters.
+_cdh_edit() {
+    local src tmp
+    _cdh_paths
+    src=$_CDH_HISTORY tmp=$_CDH_HISTORY.$$
+    [[ -e "$src" ]] || src=/dev/null
+    if _CDH_D="${2:-}" command awk -F '\t' -v OFS='\t' 'BEGIN { d = ENVIRON["_CDH_D"] } '"$_CDH_ROW $1" "$src" > "$tmp"; then
+        command mv "$tmp" "$_CDH_HISTORY"
+    else
+        command rm -f "$tmp"
+        return 1
     fi
+}
+
+# Record a visit: bump time and count, or append a new entry. Over the limit,
+# the least recently visited entries go first.
+# shellcheck disable=SC2016  # $1/$2/$0 in the awk program are awk fields
+_cdh_add() {
+    local now max="${CDH_MAX_HISTORY:-100}"
+    now=${EPOCHSECONDS:-$(command date +%s)}
+    [[ "$max" =~ ^[1-9][0-9]*$ ]] || max=100
+    _cdh_edit '{ t[++n] = $1; c[n] = $2; q[n] = p; if (p == d) hit = n }
+        END {
+            if (hit) { t[hit] = '"$now"'; c[hit]++ } else { n++; t[n] = '"$now"'; c[n] = 1; q[n] = d }
+            for (k = n - '"$max"'; k > 0; k--) {
+                m = 0
+                for (i = 1; i <= n; i++) if (!(i in gone) && (!m || t[i] + 0 < t[m] + 0)) m = i
+                gone[m] = 1
+            }
+            for (i = 1; i <= n; i++) if (!(i in gone)) print t[i], c[i], q[i]
+        }' "$1"
+}
+
+# Sort orders for the list, in ctrl-s cycle and menu order; the first is the default.
+# The numbers shown always follow the current sort.
+_CDH_SORTS=(manual recent visits name)
+
+_cdh_sort_label() {
+    case "$1" in
+        manual) echo "manual order" ;;
+        recent) echo "most recent first" ;;
+        visits) echo "most visited first" ;;
+        name) echo "name A-Z" ;;
+    esac
+}
+
+# The saved sort, or the default when unset or unknown
+_cdh_sort() {
+    local s want
+    want=$(_cdh_config_get sort)
+    for s in "${_CDH_SORTS[@]}"; do [[ "$s" == "$want" ]] && { echo "$s"; return 0; }; done
+    for s in "${_CDH_SORTS[@]}"; do echo "$s"; return 0; done
+}
+
+_cdh_sort_next() {
+    local s cur first="" take=0
+    cur=$(_cdh_sort)
+    for s in "${_CDH_SORTS[@]}"; do
+        [[ -z "$first" ]] && first=$s
+        [[ $take == 1 ]] && { echo "$s"; return 0; }
+        [[ "$s" == "$cur" ]] && take=1
+    done
+    echo "$first"
+}
+
+_cdh_set_sort() {
+    local s
+    for s in "${_CDH_SORTS[@]}"; do
+        if [[ "$s" == "$1" ]]; then
+            _cdh_config_set sort "$s" && echo "✓ Sort: $(_cdh_sort_label "$s")"
+            return
+        fi
+    done
+    echo "Error: Unknown sort: $1 (use ${_CDH_SORTS[*]})" >&2
+    return 1
+}
+
+# Menu to pick the sort; Enter keeps the current one
+_cdh_prompt_sort() {
+    local current reply s n
+    current=$(_cdh_sort)
+    echo "Sort:"
+    n=0
+    for s in "${_CDH_SORTS[@]}"; do
+        n=$((n + 1))
+        printf '  %s) %s%s\n' "$n" "$(_cdh_sort_label "$s")" "$([[ "$current" == "$s" ]] && echo '  [current]')"
+    done
+    while true; do
+        printf 'Choice [Enter = keep]: '
+        IFS= read -r reply || return 0
+        [[ -z "$reply" ]] && return 0
+        n=0
+        for s in "${_CDH_SORTS[@]}"; do
+            n=$((n + 1))
+            [[ "$reply" == "$n" ]] && { _cdh_set_sort "$s"; return; }
+        done
+        echo "Error: Invalid choice: $reply" >&2
+    done
+}
+
+# Paths in the current sort; line n is entry n
+_cdh_view() {
+    local tab=$'\t'
+    case "$(_cdh_sort)" in
+        recent) _cdh_rows | command sort -s -t "$tab" -k1,1nr ;;
+        visits) _cdh_rows | command sort -s -t "$tab" -k2,2nr -k1,1nr ;;
+        name) _cdh_rows | command sort -s -t "$tab" -k3 ;;
+        *) _cdh_rows ;;
+    esac | command cut -f3-
+}
+
+_cdh_at() { _cdh_view | command sed -n "${1}p"; }
+
+# Counted from the rows the list shows: a last line without a newline counts, a blank line does not
+_cdh_count() { _cdh_rows | command awk 'END { print NR }'; }
+
+# Swap entry n with its neighbour (+1 or -1) in the manual order; prints the new position
+# shellcheck disable=SC2016  # $1/$2/$0 in the awk program are awk fields
+_cdh_move() {
+    local n="$1" m=$(($1 + $2)) total
+    total=$(_cdh_count)
+    [[ $m -ge 1 && $m -le $total ]] || { echo "$n"; return 0; }
+    _cdh_edit '{ L[++r] = $0 } END { x = L['"$n"']; L['"$n"'] = L['"$m"']; L['"$m"'] = x; for (i = 1; i <= r; i++) print L[i] }'
+    echo "$m"
+}
+
+# Go to a history entry as a visit; the cd itself must not be tracked again
+_cdh_go() {
+    local CDH_AUTO_TRACK=0
+    builtin cd -- "$1" || return 1
+    _CDH_LAST_PWD=$PWD _CDH_LAST_ENTRY=$1
+    _cdh_add "$1"
 }
 
 # Settings file: plain key=value lines, parsed as text and never sourced
@@ -89,7 +218,7 @@ _cdh_config_set() {
             done < "$_CDH_CONFIG"
         fi
         [[ $found == 1 ]] || echo "$1=$2"
-    } > "$_CDH_CONFIG.tmp" && command mv "$_CDH_CONFIG.tmp" "$_CDH_CONFIG"
+    } > "$_CDH_CONFIG.$$" && command mv "$_CDH_CONFIG.$$" "$_CDH_CONFIG"   # per shell, as in _cdh_edit
 }
 
 # Effective save mode: a number of levels (1-9) or "all". A missing or unknown saved value
@@ -116,22 +245,20 @@ _cdh_mode_label() {
     esac
 }
 
-# Shorten every entry to <levels>, keeping the first of each and the order
+# Shorten entries by a "path<TAB>short path" list, in one rewrite, keeping the order. Entries
+# that become the same one merge: visits add up, the latest time wins.
+# shellcheck disable=SC2016  # $1/$2/$0 in the awk program are awk fields
 _cdh_collapse() {
-    local levels="$1" dir short count=0
-    _cdh_paths
-    : > "$_CDH_HISTORY.tmp"
-    while IFS= read -r dir; do
-        short=$(_cdh_trim "$dir" "$levels")
-        [[ "$short" != "$dir" ]] && count=$((count + 1))
-        command grep -Fxq -- "$short" "$_CDH_HISTORY.tmp" || printf '%s\n' "$short" >> "$_CDH_HISTORY.tmp"
-    done < "$_CDH_HISTORY"
-    command mv "$_CDH_HISTORY.tmp" "$_CDH_HISTORY" && echo "✓ Shortened $count entries"
+    _cdh_edit 'BEGIN { x = split(d, L, "\n"); for (i = 1; i <= x; i++) if (split(L[i], f, "\t") == 2) to[f[1]] = f[2] }
+        { if (p in to) p = to[p]
+          if (!(p in k)) { k[p] = ++n; q[n] = p; t[n] = $1; c[n] = $2 }
+          else { j = k[p]; c[j] += $2; if ($1 + 0 > t[j] + 0) t[j] = $1 } }
+        END { for (i = 1; i <= n; i++) print t[i], c[i], q[i] }' "$1"
 }
 
 # Save the mode (1-9 or all); a shallower mode offers to shorten existing entries
 _cdh_set_mode() {
-    local mode="$1" dir short reply count=0
+    local mode="$1" dir short reply shorten="" count=0
     _cdh_paths
 
     if [[ ! "$mode" =~ ^([1-9]|all)$ ]]; then
@@ -150,9 +277,10 @@ _cdh_set_mode() {
         if [[ "$short" != "$dir" ]]; then
             [[ $count == 0 ]] && echo "These entries are deeper than that and would be shortened:"
             printf '  %s -> %s\n' "$dir" "$short"
+            shorten+="$dir"$'\t'"$short"$'\n'
             count=$((count + 1))
         fi
-    done < "$_CDH_HISTORY"
+    done < <(_cdh_rows | command cut -f3-)
     [[ $count -gt 0 ]] || return 0
 
     if ! _cdh_interactive; then
@@ -162,7 +290,8 @@ _cdh_set_mode() {
     printf 'Shorten them? [y/N] '
     IFS= read -r reply || reply=""
     if [[ "$reply" == [yY] ]]; then
-        _cdh_collapse "$mode"
+        # Exactly the changes shown above are applied
+        _cdh_collapse "$shorten" && echo "✓ Shortened $count entries"
     fi
 }
 
@@ -196,36 +325,55 @@ _cdh_interactive() {
 # Remove entry <n> from the history; the directory on disk is untouched
 _cdh_remove_index() {
     local index="$1"
-    _cdh_paths
     local total removed
-    total=$(command wc -l < "$_CDH_HISTORY" 2>/dev/null | command tr -d ' ')
+    total=$(_cdh_count)
 
-    if [[ ! "$index" =~ ^[1-9][0-9]{0,8}$ ]] || [[ $index -gt ${total:-0} ]]; then
-        echo "Error: Invalid index (must be 1-${total:-0})" >&2
+    if [[ ! "$index" =~ $_CDH_POSITION ]] || [[ $index -gt $total ]]; then
+        echo "Error: Invalid index (must be 1-$total)" >&2
         return 1
     fi
 
-    removed=$(command sed -n "${index}p" "$_CDH_HISTORY")
-    command sed -i.bak "${index}d" "$_CDH_HISTORY" && command rm "${_CDH_HISTORY}.bak"
-    echo "✓ Removed: $removed"
+    removed=$(_cdh_at "$index")
+    _cdh_edit 'p != d' "$removed" && echo "✓ Removed: $removed"
 }
 
-# Numbered listing, marking entries whose directory is gone
+# "N: label<TAB>path" in the current sort; the label shows the home folder as ~
+_cdh_numbered() {
+    _cdh_view | command awk '{
+        h = ENVIRON["HOME"]; label = $0
+        if (h != "" && h != "/" && (label == h || index(label, h "/") == 1)) label = "~" substr(label, length(h) + 1)
+        printf "%2d: %s\t%s\n", NR, label, $0
+    }'
+}
+
+# Numbered listing in the current sort, marking entries whose directory is gone
 _cdh_list() {
-    _cdh_paths
-    local i=0 dir
+    local label dir
     echo "Directory history:"
-    while IFS= read -r dir; do
-        i=$((i + 1))
+    while IFS=$'\t' read -r label dir; do
         if [[ -d "$dir" ]]; then
-            printf "%2d: %s\n" "$i" "$dir"
+            printf '%s\n' "$label"
         else
-            printf "%2d: %s [MISSING]\n" "$i" "$dir"
+            printf '%s [MISSING]\n' "$label"
         fi
-    done < "$_CDH_HISTORY"
+    done < <(_cdh_numbered)
 }
 
-# After an install or upgrade, ask for the save mode once, in a real terminal only
+# Read one key from stdin (a newline reads as empty)
+_cdh_key() {
+    local key
+    if [[ -n "${ZSH_VERSION:-}" ]]; then
+        # With -u, zsh reads in line mode (waits for Enter), so a terminal is read directly
+        if [[ -t 0 ]]; then read -r -k1 key || return 1; else read -r -k1 -u0 key || return 1; fi
+    else
+        IFS= read -r -n1 key || return 1
+    fi
+    [[ "$key" == $'\n' ]] && key=""
+    printf '%s' "$key"
+}
+
+# After an install or upgrade, ask for the save mode and sort once, in a real terminal only.
+# install.sh calls this too, so the first cdh run after it asks nothing.
 _cdh_check_upgrade() {
     local seen intro="cdh updated to"
     seen=$(_cdh_config_get version)
@@ -233,10 +381,15 @@ _cdh_check_upgrade() {
     _cdh_interactive || return 0
     # Remember first: if the config cannot be written, asking would repeat on every call
     _cdh_config_set version "$CDH_VERSION" 2>/dev/null || return 0
-    [[ "${1:-}" == "config" || -n "${CDH_AUTO_TRACK_ROOT_ONLY:-}" ]] && return 0
+    [[ "${1:-}" == "config" ]] && return 0
     [[ -z "$seen" ]] && intro="Welcome to cdh"
-    echo "$intro $CDH_VERSION. Choose how directories are saved (change later with 'cdh config')."
-    _cdh_prompt_mode
+    echo "$intro $CDH_VERSION. Choose how directories are saved and sorted (change later with 'cdh config')."
+    # The env var fixes the save mode, so only the sort is asked then
+    if [[ -z "${CDH_AUTO_TRACK_ROOT_ONLY:-}" ]]; then
+        _cdh_prompt_mode
+        echo ""
+    fi
+    _cdh_prompt_sort
     echo ""
 }
 
@@ -253,12 +406,10 @@ cdh() {
                 return 1
             fi
             
-            # Mute auto-tracking so the trimmed parent isn't saved too (zsh chpwd / bash prompt)
+            # Absolute path; resolving it must not fire tracking (zsh chpwd) nor print (CDPATH)
             local CDH_AUTO_TRACK=0
-            builtin cd -- "$target" || return 1
-            _CDH_LAST_PWD=$PWD
-            _cdh_add "$PWD"
-            printf '✓ Added to history: %s\n' "$PWD"
+            target=$(builtin cd -- "$target" >/dev/null && pwd) || return 1
+            _cdh_go "$target" && printf '✓ Added to history: %s\n' "$target"
             ;;
             
         remove|rm)
@@ -271,11 +422,20 @@ cdh() {
             
         clean|clear)
             # ":" is required: a bare "> file" runs NULLCMD (cat) in zsh and hangs
-            : > "$_CDH_HISTORY"
-            echo "✓ History cleared"
+            : > "$_CDH_HISTORY" && echo "✓ History cleared"
             ;;
             
         config)
+            if [[ "${2:-}" == sort ]]; then
+                if [[ -n "${3:-}" ]]; then
+                    _cdh_set_sort "$3"
+                elif _cdh_interactive; then
+                    _cdh_prompt_sort
+                else
+                    echo "Sort: $(_cdh_sort_label "$(_cdh_sort)")"
+                fi
+                return
+            fi
             if [[ -n "${2:-}" ]]; then
                 _cdh_set_mode "$2"
                 return
@@ -287,10 +447,11 @@ cdh() {
             else
                 case "$(_cdh_config_get mode)" in [1-9]|all) src="config file" ;; esac
             fi
-            [[ -f "$_CDH_HISTORY" ]] && count=$(command wc -l < "$_CDH_HISTORY" | command tr -d ' ')
+            count=$(_cdh_count)
 
             echo "cdh $CDH_VERSION"
             echo "  Save mode: $(_cdh_mode_label "$(_cdh_mode)") ($src)"
+            echo "  Sort: $(_cdh_sort_label "$(_cdh_sort)")"
             echo "  History: $_CDH_HISTORY"
             echo "  Entries: $count"
             echo "  Config: $_CDH_CONFIG"
@@ -300,26 +461,36 @@ cdh() {
             _cdh_interactive || return 0
             echo ""
             _cdh_prompt_mode
+            echo ""
+            _cdh_prompt_sort
             ;;
             
         help|-h|--help)
-            command cat << 'EOF'
-cdh - Directory history navigator
+            # Unquoted: the sort names come from _CDH_SORTS; keep $, ` and \ out of this text
+            command cat << EOF
+cdh - jump back to directories you've used
 
-Usage:
-    cdh                    - Pick a directory (fzf: ctrl-d removes; list: d<n> removes)
-    cdh <index>            - Change to directory at index
-    cdh add [dir]          - Add directory to history
-    cdh remove <index>     - Remove entry at index
-    cdh clean              - Clear history
-    cdh config [1-9|all]   - Show settings / choose how many levels to save
-    
-Environment variables:
-    DIR_HISTORY_FILE           - History file path (default: ~/.dir_history)
-    CDH_AUTO_TRACK             - Auto-track on cd (default: 1)
-    CDH_AUTO_TRACK_ROOT_ONLY   - 1=save by levels, 0=every dir; overrides 'cdh config'
-    CDH_MAX_HISTORY            - Max entries (default: 100)
-    CDH_USE_FZF                - Use fzf for selection (default: 1)
+    cdh                     show your directories and pick one
+    cdh 3                   go to directory 3
+    cdh add [dir]           go to a directory and add it to the list
+    cdh remove 3            take directory 3 off the list
+    cdh clean               empty the list
+    cdh config [1-9|all]    show your settings, or how deep to save (default 1)
+    cdh config sort [name]  choose the order: ${_CDH_SORTS[*]}
+
+With the list open:
+    1-9                     go to that directory
+    ctrl-s                  change the order            (without fzf: s)
+    ctrl-d                  take it off the list        (without fzf: d<n>)
+    shift-up/down           move it, in your own order
+    g<n>                    go to directory 10 or more  (without fzf)
+
+Settings, above the line that loads cdh:
+    DIR_HISTORY_FILE        where the list is kept (~/.dir_history)
+    CDH_AUTO_TRACK=0        don't add directories when you cd
+    CDH_AUTO_TRACK_ROOT_ONLY  1 saves projects, 0 every directory
+    CDH_MAX_HISTORY         how many directories to keep (100)
+    CDH_USE_FZF=0           don't use fzf
 EOF
             ;;
             
@@ -330,12 +501,10 @@ EOF
                 return 1
             fi
             
-            local index="$1"
-            local total
-            total=$(command wc -l < "$_CDH_HISTORY" | command tr -d ' ')
+            local index="$1" total target
+            total=$(_cdh_count)
 
-            # Reject "1abc", "1 2", "007" and huge numbers before any arithmetic
-            if [[ ! "$index" =~ ^[1-9][0-9]{0,8}$ ]]; then
+            if [[ ! "$index" =~ $_CDH_POSITION ]]; then
                 echo "Error: Invalid index: $index" >&2
                 return 1
             fi
@@ -345,50 +514,96 @@ EOF
                 return 1
             fi
             
-            local target
-            target=$(command sed -n "${index}p" "$_CDH_HISTORY")
-            
+            target=$(_cdh_at "$index")
+
             if [[ ! -d "$target" ]]; then
                 echo "Error: Directory not found: $target" >&2
                 return 1
             fi
             
-            builtin cd -- "$target" && echo "✓ #$index: $target"
+            _cdh_go "$target" && echo "✓ #$index: $target"
             ;;
             
         "")
             # Both loops run until the history is empty (or the user leaves)
             # Try fzf if enabled and available
             if [[ "${CDH_USE_FZF:-1}" == "1" ]] && command -v fzf &>/dev/null; then
-                local out key selection index target
-                # shortcut: cursor resets to the top after ctrl-d; use --bind 'load:pos(N)' (fzf >=0.36) if users complain
+                local out key selection index sort header expect pos=1 lines height max preview
                 while [[ -s "$_CDH_HISTORY" ]]; do
+                    sort=$(_cdh_sort)
+                    header="enter: go · 1-9: jump · ctrl-d: remove"$'\n'"ctrl-s: sort ($(_cdh_sort_label "$sort"))"
+                    expect=ctrl-d,ctrl-s,1,2,3,4,5,6,7,8,9
+                    # Moving only makes sense in the saved order; elsewhere shift-up/down keep fzf's preview scroll
+                    if [[ "$sort" == manual ]]; then
+                        header="$header · shift-↑↓: move"
+                        expect="$expect,shift-up,shift-down"
+                    fi
+                    # As tall as the list (entries + prompt, info and 2 header lines), one empty row, and a
+                    # 5-row preview with its border below it, at most 60% of the terminal (the empty row goes first). Counted here because fzf's
+                    # adaptive height (~) leaves no room for a preview underneath. When that cannot fit
+                    # the preview and 3 entries, the preview is hidden. LINES is unset in non-interactive shells.
+                    lines=${LINES:-$(command tput lines 2>/dev/null)}
+                    max=$((${lines:-24} * 60 / 100))
+                    preview='down,5'
+                    height=$(($(_cdh_count) + 4 + 1 + 5 + 2))
+                    if [[ $height -gt $max ]]; then
+                        height=$max
+                        [[ $max -lt $((3 + 4 + 5 + 2)) ]] && preview="$preview,hidden"
+                    fi
+                    # Shows the label, searches it, previews the real path after the TAB, in columns
                     # shellcheck disable=SC2016  # the preview is expanded by fzf's shell, per entry
-                    out=$(command nl -w2 -s': ' "$_CDH_HISTORY" | fzf --height 40% --reverse --expect=ctrl-d \
-                        --header 'enter: go · ctrl-d: remove' --delimiter=': ' \
-                        --preview 'COLUMNS=${FZF_PREVIEW_COLUMNS:-80} ls -ACp -- {2..} 2>/dev/null || echo "Directory not found"' \
-                        --preview-window=down:3) || return 0
+                    out=$(_cdh_numbered | fzf --height "$height" --preview-window "$preview" --reverse \
+                        --expect="$expect" --header "$header" --delimiter=$'\t' --with-nth=1 --bind "load:pos($pos)" \
+                        --preview 'COLUMNS=${FZF_PREVIEW_COLUMNS:-80} ls -ACp -- {2..} 2>/dev/null || echo "Directory not found"') ||
+                        case $? in
+                            # fzf could not start: older than 0.36 (load event, pos action) or broken
+                            2) echo "Note: cdh needs fzf 0.36 or newer; showing the plain list (CDH_USE_FZF=0 skips fzf)" >&2
+                               CDH_USE_FZF=0 cdh; return ;;
+                            # 1 is also a query that matches nothing: a key from --expect still counts then
+                            *) [[ -n "${out%%$'\n'*}" ]] || return 0 ;;
+                        esac
                     key=${out%%$'\n'*}
                     selection=${out#*$'\n'}
-                    if [[ "$key" == "ctrl-d" ]]; then
-                        index=${selection%%:*}
-                        _cdh_remove_index "${index// /}"
-                        continue
-                    fi
-                    target="${selection#*: }"
-                    builtin cd -- "$target" && echo "✓ $target"
-                    return
+                    index=${selection%%:*}
+                    index=${index// /}
+                    # Going uses cdh <n>, so its checks apply; on an error the picker opens again
+                    case "$key" in
+                        [1-9]) [[ $key -le $(_cdh_count) ]] && cdh "$key" && return ;;
+                        ctrl-s) _cdh_set_sort "$(_cdh_sort_next)" >/dev/null; pos=1 ;;
+                        *)
+                            # The rest act on the highlighted entry: none when the query matches nothing
+                            [[ "$index" =~ $_CDH_POSITION ]] || continue
+                            case "$key" in
+                                ctrl-d) _cdh_remove_index "$index"; pos=$index ;;
+                                shift-up) pos=$(_cdh_move "$index" -1) ;;
+                                shift-down) pos=$(_cdh_move "$index" 1) ;;
+                                *) cdh "$index" && return; pos=$index ;;
+                            esac
+                            ;;
+                    esac
                 done
             else
-                local reply
+                local key reply
                 while [[ -s "$_CDH_HISTORY" ]]; do
                     _cdh_list
                     _cdh_interactive || return 0
-                    printf 'Number to go, d<n> to remove, Enter or q to quit: '
-                    IFS= read -r reply || return 0
-                    case "$reply" in
-                        d*) _cdh_remove_index "${reply#d}" ;;
-                        [0-9]*) cdh "$reply"; return ;;
+                    printf '1-9: go · g<n>: go · d<n>: remove · s: sort (%s) · Enter/q: quit ' "$(_cdh_sort_label "$(_cdh_sort)")"
+                    key=$(_cdh_key) || return 0
+                    echo
+                    case "$key" in
+                        [1-9]) cdh "$key" && return ;;
+                        s) _cdh_set_sort "$(_cdh_sort_next)" ;;
+                        g|d)
+                            printf 'Number: '
+                            IFS= read -r reply || return 0
+                            if [[ "$key" == d ]]; then
+                                _cdh_remove_index "$reply"
+                            elif [[ "$reply" == [0-9]* ]]; then
+                                cdh "$reply" && return
+                            else
+                                echo "Error: Invalid index: $reply" >&2
+                            fi
+                            ;;
                         *) return 0 ;;
                     esac
                 done
@@ -408,17 +623,18 @@ EOF
 _cdh_track() {
     [[ "${CDH_AUTO_TRACK:-1}" == "0" ]] && return 0
     
-    local mode
+    local mode entry=$PWD
     mode=$(_cdh_mode)
-    if [[ "$mode" == "all" ]]; then
-        _cdh_add "$PWD"
-    else
-        _cdh_add "$(_cdh_trim "$PWD" "$mode")"
-    fi
+    [[ "$mode" == "all" ]] || entry=$(_cdh_trim "$PWD" "$mode")
+    # Moving around inside the same entry is one visit
+    [[ "$entry" == "${_CDH_LAST_ENTRY:-}" ]] && return 0
+    _CDH_LAST_ENTRY=$entry
+    _cdh_add "$entry"
 }
 
 # Setup for zsh
 if [[ -n "${ZSH_VERSION:-}" ]]; then
+    zmodload zsh/datetime 2>/dev/null  # $EPOCHSECONDS for visit times, without forking date
     autoload -U add-zsh-hook 2>/dev/null && add-zsh-hook chpwd _cdh_track
 fi
 

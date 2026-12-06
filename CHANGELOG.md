@@ -1,5 +1,29 @@
 # Changelog
 
+## [3.2.0] - 2026-12-06
+
+### Added
+
+- Sort the list four ways: manual (your own order, the default), most recent first, most visited first, or name A-Z. Press `ctrl-s` in fzf or `s` in the plain list to switch, or run `cdh config sort recent`. cdh remembers your choice.
+- Press a number from 1 to 9 to go straight to that folder, in fzf and in the plain list. For 10 and up, type `g` and the number in the plain list, or use `cdh 12`.
+- In manual order, `shift-up` and `shift-down` in fzf move the highlighted folder up or down the list.
+- The installer asks for the save mode and the sort when you run it in a terminal.
+
+### Changed
+
+- The numbers follow the sort on screen: `cdh 2` and `cdh remove 2` mean the second folder in the list you see.
+- The fzf list is only as tall as your history, with a bigger preview of the folder below it. On very short terminals the preview hides so the list still fits.
+- Folders in your home show as `~/…`.
+- When the list is full, cdh drops the folder you visited longest ago instead of the oldest line.
+- The history file now keeps when you last visited each folder and how often, as `time<TAB>visits<TAB>path` lines. Older files keep working and are upgraded on the next change. An older cdh cannot read the new lines, so don't downgrade without clearing the history.
+
+### Fixed
+
+- After you remove a folder in fzf, the cursor stays where it was instead of jumping to the top.
+- Terminals saving at the same moment, like tabs opening together, can no longer wipe the history.
+- Empty lines in the history file no longer show up as nameless folders, and a last line without a newline can be picked too.
+- `cdh clean` no longer says the history was cleared when it could not write it.
+
 ## [3.1.0] - 2026-12-06
 
 ### Added

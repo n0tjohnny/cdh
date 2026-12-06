@@ -76,4 +76,10 @@ else
         printf '%s\n' "$active" | grep 'cdh\.zsh' | sed 's/^/  /' >&2
     fi
 fi
+# In a terminal, ask the save mode and sort now with cdh's own prompt; cdh then skips its first-run questions
+if [ -t 0 ] && [ -t 1 ]; then
+    echo ""
+    # shellcheck disable=SC2016  # expanded by the child shell
+    "$SHELL" -c '. "$1" && _cdh_check_upgrade' cdh "$TARGET" || true
+fi
 echo "Open a new terminal (or run: source $rc), then run: cdh"
